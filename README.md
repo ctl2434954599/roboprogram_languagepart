@@ -1,0 +1,2 @@
+# roboprogram_languagepart
+这是本人大一上学期12.12日参加深度机智黑客松比赛负责的part，本人负责将用户的语音收集，转化为文字，再通过llm变为physbrain模型可理解的prompt。
