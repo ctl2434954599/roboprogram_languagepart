@@ -48,7 +48,8 @@ class SegmentationTest(unittest.TestCase):
             segmenter.feed(None, True)
         for _ in range(50):
             self.assertIsNone(segmenter.feed(None, False))
-        segmenter.feed(None, True)
+        for _ in range(3):
+            segmenter.feed(None, True)
         for _ in range(66):
             self.assertIsNone(segmenter.feed(None, False))
         first = segmenter.feed(None, False)
@@ -115,7 +116,8 @@ class CapturePipelineTest(unittest.TestCase):
             calls[0] += 1
             if calls[0] == 180:
                 stop.set()
-            return np.zeros((size, 1), dtype=np.float32), False
+            amplitude = .05 if calls[0] <= 3 else 0
+            return np.full((size, 1), amplitude, dtype=np.float32), False
         stream.read.side_effect = read
         sd = Mock()
         sd.query_devices.return_value = {"name": "test", "hostapi": 0, "max_input_channels": 1, "default_samplerate": 44100}

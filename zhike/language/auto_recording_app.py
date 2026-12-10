@@ -14,6 +14,7 @@ import uuid
 from .recording import DEFAULT_RECORDING_DIR, list_input_devices
 from .voice_activity import listen_for_speech
 from .asr import FunAsrTranscriber, transcribe_take
+from .input_filter import InputSuppressionGate
 
 SETTINGS_PATH = DEFAULT_RECORDING_DIR.parent / "recorder_settings.json"
 
@@ -80,6 +81,10 @@ def launch_gui(enable_asr=False):
     channel = tk.StringVar(value=str(load_settings().get("channel", 1)))
     channel_control = ttk.Spinbox(controls, from_=1, to=64, width=4, textvariable=channel)
     channel_control.pack(side="left")
+    noise_enabled = tk.BooleanVar(value=True)
+    filter_controls = ttk.Frame(panel)
+    filter_controls.pack(fill="x")
+    ttk.Checkbutton(filter_controls, text="背景噪声过滤（下次开始监听时生效）", variable=noise_enabled).pack(side="left")
     ttk.Label(controls, text="   自动结束：连续 >2 秒无人声   前置缓存：0.6 秒   单段上限：60 秒").pack(side="left")
     buttons = ttk.Frame(panel)
     buttons.pack(fill="x", pady=8)
@@ -106,6 +111,7 @@ def launch_gui(enable_asr=False):
     asr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-dispatch")
     asr_pending = set()
     asr_futures = []
+    input_gate = InputSuppressionGate()
     idle_since = [time.monotonic()]
 
     def show(text):
@@ -198,10 +204,11 @@ def launch_gui(enable_asr=False):
             status.set("设备检查失败")
             show(str(exc))
 
-    def worker(device, input_channel, stop_event):
+    def worker(device, input_channel, stop_event, filter_enabled):
         try:
             listen_for_speech(device=device, channel=input_channel, stop_event=stop_event,
                               session_id="listen_" + uuid.uuid4().hex,
+                              input_gate=input_gate, noise_filter=filter_enabled,
                               emit=lambda kind, value: events.put((kind, value)))
         except Exception as exc:
             events.put(("error", str(exc)))
@@ -248,7 +255,7 @@ def launch_gui(enable_asr=False):
         show("检测到人声后自动记录；超过 2 秒没有人声自动保存并继续等待。\n"
              "不足 2 秒的停顿仍属于同一段。点击停止监听可结束本次采集。\n"
              "VAD 不区分讲话者，旁人说话也可能触发。")
-        state["thread"] = threading.Thread(target=worker, args=(chosen["index"], input_channel, state["stop"]))
+        state["thread"] = threading.Thread(target=worker, args=(chosen["index"], input_channel, state["stop"], noise_enabled.get()))
         state["thread"].start()
 
     def stop():
@@ -276,6 +283,32 @@ def launch_gui(enable_asr=False):
         if os.name == "nt":
             os.startfile(str(DEFAULT_RECORDING_DIR))
 
+    def output_test():
+        if os.name != "nt" or state["closing"] or state.get("output_thread") and state["output_thread"].is_alive():
+            return
+        def job():
+            import math
+            import struct
+            import wave
+            import winsound
+            token = "demo-output-test"
+            input_gate.begin(token)
+            try:
+                path = DEFAULT_RECORDING_DIR.parent / "output_test.wav"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with wave.open(str(path), "wb") as audio:
+                    audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                    audio.writeframes(b"".join(struct.pack("<h", int(2500 * math.sin(2 * math.pi * 440 * i / 16000))) for i in range(32000)))
+                winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+            except Exception as exc:
+                events.put(("output_error", str(exc)))
+            finally:
+                input_gate.end(token)
+        state["output_thread"] = threading.Thread(target=job)
+        state["output_thread"].start()
+
+    ttk.Button(filter_controls, text="播放隔离测试", command=output_test).pack(side="left", padx=8)
+
     start_button = ttk.Button(buttons, text="开始监听", command=start)
     start_button.pack(side="left", padx=(0, 8))
     stop_button = ttk.Button(buttons, text="停止监听", command=stop, state="disabled")
@@ -296,7 +329,9 @@ def launch_gui(enable_asr=False):
                 if kind == "status":
                     level["value"] = min(100, value["peak"] * 100)
                     if state["stop"] and not state["stop"].is_set():
-                        if value["state"] == "waiting":
+                        if value["state"] == "output_suppressed":
+                            status.set("系统正在播放 · 暂停接收（结束后300ms恢复）")
+                        elif value["state"] == "waiting":
                             status.set("正在监听 · 等待说话（不会保存空白录音）")
                         elif value["state"] == "speaking":
                             status.set("检测到人声 · 正在记录")
@@ -339,6 +374,8 @@ def launch_gui(enable_asr=False):
                     state["asr_ready"] = False
                     asr_status.set("模型准备失败")
                     show(value + "\n请先运行安装与模型准备CMD，再重开演示。")
+                elif kind == "output_error":
+                    show("隔离测试播放失败：" + value)
                 elif kind == "error":
                     show("监听异常：" + value + "\n\n已保存的录音可回放。未完成片段若已保存会标记 capture_error。")
                     state["error"] = value
