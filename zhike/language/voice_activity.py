@@ -18,7 +18,7 @@ from .recording import DEFAULT_RECORDING_DIR, _dependencies, save_take
 class SpeechSegmenter:
     FRAME_MS = 30
 
-    def __init__(self, silence_ms=5000, max_duration_ms=60000):
+    def __init__(self, silence_ms=2000, max_duration_ms=60000):
         if silence_ms < 0 or max_duration_ms <= silence_ms + 600:
             raise ValueError("分段时长设置无效")
         self.silence_ms = silence_ms
@@ -82,7 +82,7 @@ class SpeechSegmenter:
 
 def listen_for_speech(*, device, channel=1, stop_event=None, session_id=None,
                       output_dir=DEFAULT_RECORDING_DIR, emit=None, clock_ms=None):
-    """Keep listening until stopped. Save each utterance after >5s VAD silence.
+    """Keep listening until stopped. Save each utterance after >2s VAD silence.
 
     All saved sample intervals include pre-roll and the end-of-speech waiting
     period. Their timestamps use a host-clock estimate plus sample offsets.
@@ -143,7 +143,7 @@ def listen_for_speech(*, device, channel=1, stop_event=None, session_id=None,
             "selected_channel": channel, "capture_channels": channels,
             "overflow_count": int(segment["stop_reason"] == "capture_error"),
             "vad": {"engine": "webrtcvad", "mode": 2, "frame_ms": 30,
-                    "end_silence_ms": 5000, "pre_roll_ms": 600,
+                    "end_silence_ms": 2000, "pre_roll_ms": 600,
                     "start_rule": "at_least_3_positive_frames_in_last_5",
                     "max_segment_ms": 60000},
             "clock_domain": "application_injected_or_host_monotonic_ms",
@@ -171,7 +171,7 @@ def listen_for_speech(*, device, channel=1, stop_event=None, session_id=None,
             futures.append(saver.submit(save_segment, segment, clock_ms()))
 
         try:
-            with sd.InputStream(device=device, samplerate=rate, channels=channels, dtype="float32") as stream:
+            with sd.InputStream(device=device, samplerate=rate, channels=channels, dtype="float32", latency="high") as stream:
                 emit("status", {"state": "waiting", "quiet_ms": 0, "peak": 0})
                 # Rolling context avoids restarting the resampling filter at
                 # each frame boundary. Only the newest 30ms are classified.

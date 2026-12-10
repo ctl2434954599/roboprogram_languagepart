@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import queue
 import threading
+import time
 import uuid
 
 from .recording import DEFAULT_RECORDING_DIR, list_input_devices
@@ -15,6 +16,31 @@ from .voice_activity import listen_for_speech
 from .asr import FunAsrTranscriber, transcribe_take
 
 SETTINGS_PATH = DEFAULT_RECORDING_DIR.parent / "recorder_settings.json"
+
+
+class UiEvents:
+    """Coalesce telemetry; retain completion/error events and yield to Tk."""
+    def __init__(self):
+        self._important = queue.Queue()
+        self._lock = threading.Lock()
+        self._status = None
+
+    def put(self, event):
+        if event[0] == "status":
+            with self._lock:
+                self._status = event
+        else:
+            self._important.put(event)
+
+    def get_nowait(self):
+        try:
+            return self._important.get_nowait()
+        except queue.Empty:
+            with self._lock:
+                if self._status is None:
+                    raise queue.Empty
+                event, self._status = self._status, None
+                return event
 
 
 def restore_device(devices, settings):
@@ -39,12 +65,12 @@ def launch_gui(enable_asr=False):
     from tkinter import messagebox, ttk
 
     root = tk.Tk()
-    root.title("声音模块 · 自动录音（无人声超过 5 秒分段）")
+    root.title("声音模块 · 自动录音（无人声超过 2 秒分段）")
     root.geometry("900x690")
     root.minsize(780, 600)
     panel = ttk.Frame(root, padding=18)
     panel.pack(fill="both", expand=True)
-    ttk.Label(panel, text="说话自动开始 · 无人声超过 5 秒自动保存", font=("Microsoft YaHei UI", 17)).pack(anchor="w")
+    ttk.Label(panel, text="说话自动开始 · 无人声超过 2 秒自动保存", font=("Microsoft YaHei UI", 17)).pack(anchor="w")
     ttk.Label(panel, text="每段保存后继续监听；可启用本地 Paraformer 转文字。首次使用先按说明准备模型，回放前停止监听。").pack(anchor="w", pady=10)
     selector = ttk.Combobox(panel, state="readonly", width=100)
     selector.pack(fill="x")
@@ -54,7 +80,7 @@ def launch_gui(enable_asr=False):
     channel = tk.StringVar(value=str(load_settings().get("channel", 1)))
     channel_control = ttk.Spinbox(controls, from_=1, to=64, width=4, textvariable=channel)
     channel_control.pack(side="left")
-    ttk.Label(controls, text="   自动结束：连续 >5 秒无人声   前置缓存：0.6 秒   单段上限：60 秒").pack(side="left")
+    ttk.Label(controls, text="   自动结束：连续 >2 秒无人声   前置缓存：0.6 秒   单段上限：60 秒").pack(side="left")
     buttons = ttk.Frame(panel)
     buttons.pack(fill="x", pady=8)
     asr_controls = ttk.Frame(panel)
@@ -74,12 +100,13 @@ def launch_gui(enable_asr=False):
     details = tk.Text(panel, height=12, state="disabled", wrap="word")
     details.pack(fill="both", expand=True, pady=(10, 0))
     devices, takes = [], []
-    events = queue.Queue()
+    events = UiEvents()
     state = {"running": False, "closing": False, "stop": None, "thread": None, "asr_ready": False, "model_loading": False}
     transcriber = FunAsrTranscriber()
     asr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-dispatch")
     asr_pending = set()
     asr_futures = []
+    idle_since = [time.monotonic()]
 
     def show(text):
         details.configure(state="normal")
@@ -95,7 +122,7 @@ def launch_gui(enable_asr=False):
         transcript = take.get("transcription")
         transcription_text = ("识别文字：" + transcript["text"] + "\n（原始转写，尚未发送给 Agent）\n\n") if transcript else ""
         if transcript and isinstance(transcript.get("inference_s"), (int, float)):
-            transcription_text += f"模型识别耗时：{transcript['inference_s']:.3f} 秒（另有5秒静音等待）\n"
+            transcription_text += f"模型识别耗时：{transcript['inference_s']:.3f} 秒（另有2秒静音等待）\n"
             if "end_to_text_s" in transcript:
                 transcription_text += f"最后人声到文字：{transcript['end_to_text_s']:.2f} 秒\n"
         transcription_text += ("识别错误：" + take["asr_error"] + "\n\n") if take.get("asr_error") else ""
@@ -137,6 +164,16 @@ def launch_gui(enable_asr=False):
                 events.put(("model_ready", None))
             except Exception as exc:
                 events.put(("model_error", str(exc)))
+        asr_futures.append(asr_pool.submit(job))
+
+    def release_model():
+        if state["running"] or asr_pending or state["model_loading"] or not state["asr_ready"]:
+            return
+        state["asr_ready"] = False
+        asr_status.set("正在释放识别模型内存……")
+        def job():
+            transcriber.release()
+            events.put(("model_released", None))
         asr_futures.append(asr_pool.submit(job))
 
     def recognize_selected():
@@ -208,8 +245,8 @@ def launch_gui(enable_asr=False):
         selector.configure(state="disabled")
         channel_control.configure(state="disabled")
         status.set("正在打开麦克风……")
-        show("检测到人声后自动记录；超过 5 秒没有人声自动保存并继续等待。\n"
-             "不足 5 秒的停顿仍属于同一段。点击停止监听可结束本次采集。\n"
+        show("检测到人声后自动记录；超过 2 秒没有人声自动保存并继续等待。\n"
+             "不足 2 秒的停顿仍属于同一段。点击停止监听可结束本次采集。\n"
              "VAD 不区分讲话者，旁人说话也可能触发。")
         state["thread"] = threading.Thread(target=worker, args=(chosen["index"], input_channel, state["stop"]))
         state["thread"].start()
@@ -249,11 +286,12 @@ def launch_gui(enable_asr=False):
     refresh_button.pack(side="left", padx=8)
     ttk.Button(buttons, text="打开录音目录", command=folder).pack(side="left", padx=8)
     ttk.Button(buttons, text="识别所选录音", command=recognize_selected).pack(side="left", padx=8)
+    ttk.Button(asr_controls, text="释放识别内存", command=release_model).pack(side="right")
     history.bind("<<ListboxSelect>>", show_selected)
 
     def poll():
         try:
-            while True:
+            for _ in range(40):
                 kind, value = events.get_nowait()
                 if kind == "status":
                     level["value"] = min(100, value["peak"] * 100)
@@ -263,9 +301,12 @@ def launch_gui(enable_asr=False):
                         elif value["state"] == "speaking":
                             status.set("检测到人声 · 正在记录")
                         else:
-                            status.set(f"等待结束 · 已连续 {value['quiet_ms'] / 1000:.1f} 秒无人声，超过 5 秒自动保存")
+                            status.set(f"等待结束 · 已连续 {value['quiet_ms'] / 1000:.1f} 秒无人声，超过 2 秒自动保存")
                 elif kind == "saved":
                     takes.insert(0, value)
+                    if len(takes) > 100:
+                        takes.pop()
+                        history.delete(99)
                     history.insert(0, f"第 {len(takes)} 段 | {value['duration_s']:.2f} 秒 | {value['stop_reason']} | {value['turn_id'][-8:]}")
                     history.selection_clear(0, "end")
                     history.selection_set(0)
@@ -287,9 +328,12 @@ def launch_gui(enable_asr=False):
                     asr_status.set(f"待识别 {len(asr_pending)} 段" if asr_pending else "识别完成" if kind == "asr_done" else "识别失败，见录音详情")
                     show_selected()
                 elif kind == "model_ready":
+                    idle_since[0] = time.monotonic()
                     state["asr_ready"] = True
                     state["model_loading"] = False
                     asr_status.set("模型已就绪 · 本地 Paraformer INT8")
+                elif kind == "model_released":
+                    asr_status.set("识别内存已释放；下次开始时重新加载")
                 elif kind == "model_error":
                     state["model_loading"] = False
                     state["asr_ready"] = False
@@ -299,6 +343,7 @@ def launch_gui(enable_asr=False):
                     show("监听异常：" + value + "\n\n已保存的录音可回放。未完成片段若已保存会标记 capture_error。")
                     state["error"] = value
                 elif kind == "stopped":
+                    idle_since[0] = time.monotonic()
                     state["running"] = False
                     start_button.configure(state="normal")
                     stop_button.configure(state="disabled")
@@ -310,6 +355,8 @@ def launch_gui(enable_asr=False):
                     status.set("监听因异常停止，请查看下方详情。" if state.pop("error", None) else "监听已停止，麦克风已释放。可以回放或再次开始。")
         except queue.Empty:
             pass
+        if not state["closing"] and time.monotonic() - idle_since[0] >= 60:
+            release_model()
         if state["closing"] and (state["thread"] is None or not state["thread"].is_alive()) and all(f.done() for f in asr_futures):
             asr_pool.shutdown(wait=False, cancel_futures=True)
             transcriber.close()
@@ -335,7 +382,7 @@ def launch_gui(enable_asr=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="自动录音：检测人声开始，连续超过5秒无人声自动保存")
+    parser = argparse.ArgumentParser(description="自动录音：检测人声开始，连续超过2秒无人声自动保存")
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--asr", action="store_true", help="预加载Paraformer并默认启用语音转文字")
     args = parser.parse_args()
