@@ -61,13 +61,18 @@ def load_settings():
         return {}
 
 
-def launch_gui(enable_asr=False):
+def launch_gui(enable_asr=False, enable_agent=False):
     import tkinter as tk
     from tkinter import messagebox, ttk
 
+    if enable_agent:
+        from visual_language_agent.presentation import format_understanding
+        from visual_language_agent.speech_pipeline import transcribe_and_understand
+        enable_asr = True
+
     root = tk.Tk()
-    root.title("声音模块 · 自动录音（无人声超过 2 秒分段）")
-    root.geometry("900x690")
+    root.title("语音理解验收 · ASR + Agent" if enable_agent else "声音模块 · 自动录音（无人声超过 2 秒分段）")
+    root.geometry("980x820" if enable_agent else "900x690")
     root.minsize(780, 600)
     panel = ttk.Frame(root, padding=18)
     panel.pack(fill="both", expand=True)
@@ -95,6 +100,10 @@ def launch_gui(enable_asr=False):
                     command=lambda: warmup_asr() if auto_asr.get() else None).pack(side="left")
     asr_status = tk.StringVar(value="语音识别：尚未启用")
     ttk.Label(asr_controls, textvariable=asr_status).pack(side="left", padx=10)
+    agent_summary = tk.StringVar(value="理解结果：等待你说话。请明确说出物品和数量，例如“拿一瓶水”。")
+    if enable_agent:
+        ttk.Label(panel, textvariable=agent_summary, font=("Microsoft YaHei UI", 12),
+                  wraplength=920).pack(anchor="w", pady=(8, 0))
     status = tk.StringVar(value="正在检查麦克风……")
     ttk.Label(panel, textvariable=status, font=("Microsoft YaHei UI", 12), wraplength=850).pack(anchor="w", pady=10)
     level = ttk.Progressbar(panel, maximum=100)
@@ -126,7 +135,16 @@ def launch_gui(enable_asr=False):
             return
         take = takes[selected[0]]
         transcript = take.get("transcription")
-        transcription_text = ("识别文字：" + transcript["text"] + "\n（原始转写，尚未发送给 Agent）\n\n") if transcript else ""
+        transcription_text = ("识别原话：" + transcript["text"] + "\n\n") if transcript else ""
+        report = take.get("understanding")
+        if report:
+            transcription_text += (format_understanding(report.get("result")) if report["status"] == "completed"
+                                   else report["reason"]) + "\n\n"
+            if "elapsed_s" in report:
+                transcription_text += f"理解耗时：{report['elapsed_s'] * 1000:.1f} 毫秒\n"
+            transcription_text += "理解记录：" + report.get("report_path", "") + "\n\n"
+        if take.get("understanding_error"):
+            transcription_text += "理解失败：" + take["understanding_error"] + "\n\n"
         if transcript and isinstance(transcript.get("inference_s"), (int, float)):
             transcription_text += f"模型识别耗时：{transcript['inference_s']:.3f} 秒（另有2秒静音等待）\n"
             if "end_to_text_s" in transcript:
@@ -150,11 +168,17 @@ def launch_gui(enable_asr=False):
         asr_pending.add(take["take_id"])
         asr_futures[:] = [future for future in asr_futures if not future.done()]
         take.pop("asr_error", None)
+        take.pop("understanding", None)
+        take.pop("understanding_error", None)
         asr_status.set(f"待识别 {len(asr_pending)} 段（首次加载模型较慢）")
         def job():
             try:
-                result = transcribe_take(transcriber, take["audio_path"], automatic=automatic)
-                events.put(("asr_done", (take["take_id"], result)))
+                if enable_agent:
+                    transcribe_and_understand(transcriber, take, automatic=automatic,
+                                              emit=lambda kind, value: events.put((kind, value)))
+                else:
+                    result = transcribe_take(transcriber, take["audio_path"], automatic=automatic)
+                    events.put(("asr_done", (take["take_id"], result)))
             except Exception as exc:
                 events.put(("asr_error", (take["take_id"], str(exc))))
         asr_futures.append(asr_pool.submit(job))
@@ -355,13 +379,31 @@ def launch_gui(enable_asr=False):
                     if take is not None:
                         if kind == "asr_done":
                             take["transcription"] = result
+                            if enable_agent:
+                                agent_summary.set("识别原话：" + result["text"] + "\n正在理解……")
                             print("识别文字：" + result["text"], flush=True)
                             if isinstance(result.get("inference_s"), (int, float)):
                                 print(f"模型耗时：{result['inference_s']:.3f} 秒", flush=True)
                         else:
                             take["asr_error"] = result
+                            if enable_agent:
+                                agent_summary.set("语音识别失败，本段没有生成理解结果。")
                     asr_status.set(f"待识别 {len(asr_pending)} 段" if asr_pending else "识别完成" if kind == "asr_done" else "识别失败，见录音详情")
                     show_selected()
+                elif kind in ("understanding_done", "understanding_error"):
+                    take_id, report = value
+                    take = next((item for item in takes if item["take_id"] == take_id), None)
+                    if take is not None:
+                        if kind == "understanding_done":
+                            take["understanding"] = report
+                            summary = (format_understanding(report.get("result")) if report["status"] == "completed"
+                                       else report["reason"])
+                            agent_summary.set("识别原话：" + take["transcription"]["text"] + "\n" + summary)
+                            print("理解结果：" + summary, flush=True)
+                        else:
+                            take["understanding_error"] = report
+                            agent_summary.set("理解失败：" + report + "\n识别原话已保留。")
+                        show_selected()
                 elif kind == "model_ready":
                     idle_since[0] = time.monotonic()
                     state["asr_ready"] = True
@@ -422,6 +464,7 @@ def main():
     parser = argparse.ArgumentParser(description="自动录音：检测人声开始，连续超过2秒无人声自动保存")
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--asr", action="store_true", help="预加载Paraformer并默认启用语音转文字")
+    parser.add_argument("--agent", action="store_true", help="启用ASR与理解Agent的一体化验收")
     args = parser.parse_args()
     if args.list_devices:
         print(json.dumps(list_input_devices(), ensure_ascii=False, indent=2))
@@ -444,10 +487,10 @@ def main():
                 from tkinter import Tk, messagebox
                 root = Tk()
                 root.withdraw()
-                messagebox.showinfo("声音模块已打开", "自动录音窗口已经运行，请切换到已有窗口。")
+                messagebox.showinfo("声音模块已打开", "自动录音窗口已经运行。若要切换到语音理解 Demo，请先关闭旧窗口，再重新打开对应入口。")
                 root.destroy()
                 return
-        launch_gui(enable_asr=args.asr)
+        launch_gui(enable_asr=args.asr or args.agent, enable_agent=args.agent)
     finally:
         if lock:
             lock.close()
